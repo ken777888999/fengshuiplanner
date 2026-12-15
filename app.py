@@ -128,14 +128,16 @@ else:
 
 # ============================================================
 # ✅ 模型选择：只改下面这一行，不用动环境变量
-#   'kimi-k3.1-pro'        → 走百炼 OpenAI 兼容接口（Kimi/DeepSeek/GLM 等第三方模型只支持这种方式）
+#   'kimi-k3.1-pro'        → 走百炼专属部署端点（MultiModalConversation + 流式）
 #   'qwen3.7-max-preview'  → 走 DashScope 原生接口（即原来那套逻辑，原样保留）
 # ============================================================
 LLM_MODEL = 'kimi-k3.1-pro'
-LLM_TIMEOUT = 60
 
-# 百炼 OpenAI 兼容接口（第三方模型专用）
-DASHSCOPE_COMPAT_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+# Kimi 专属部署端点（百炼控制台「模型部署」给出的 endpoint，重新部署后地址可能变）
+KIMI_BASE_HTTP_URL = "https://llm-i0cgyl9bib167lle.cn-beijing.maas.aliyuncs.com/api/v1"
+
+# 单次报告最长等待（秒）。kimi-k3 是思考型模型，非流式很容易撞 60s read timeout
+REPORT_MAX_SECONDS = 110
 
 SYSTEM_PROMPT = (
     'Expert Feng Shui consultant. Concise, professional responses. '
@@ -149,62 +151,74 @@ class LLMError(Exception):
     pass
 
 
-def _call_compat(prompt, system):
-    """第三方模型：走百炼 OpenAI 兼容接口。
+def _call_kimi_stream(prompt, system):
+    """Kimi K3：专属部署端点 + MultiModalConversation 流式调用。
 
-    注意：content 必须是纯字符串，不能用 DashScope 原生的 [{'text': ...}] 格式。
+    要点（对齐百炼官方 sample）：
+    - 必须 stream=True + incremental_output=True，否则 reasoning 阶段会读超时
+    - content 用 DashScope 格式 [{'text': ...}]，不是纯字符串
+    - 只累加 content，丢弃 reasoning_content（思考过程不返回给前端）
+    - base_http_api_url 是 dashscope 模块级全局变量，改完必须还原，
+      否则后续 qwen 原生调用会打到 Kimi 专属端点
     """
     if not QWEN_API_KEY:
         raise LLMError("QWEN_API_KEY 未配置")
 
-    url = f"{DASHSCOPE_COMPAT_URL}/chat/completions"
-    payload = {
-        "model": LLM_MODEL,
-        "messages": [
-            {"role": "system", "content": system},
-            {"role": "user", "content": prompt},
-        ],
-        # 注意：kimi-k3 系列不接受 temperature 参数（会 400），
-        # 这里刻意不传，由模型用默认值；需要时按模型名条件添加。
-    }
+    from dashscope import MultiModalConversation
 
+    user_text = f"{system}\n\n{prompt}" if system else prompt
+    messages = [{'role': 'user', 'content': [{'text': user_text}]}]
+
+    prev_base = getattr(dashscope, 'base_http_api_url', None)
+    dashscope.base_http_api_url = KIMI_BASE_HTTP_URL
+
+    parts = []
+    started = time.time()
     try:
-        r = requests.post(
-            url,
-            headers={
-                "Authorization": f"Bearer {QWEN_API_KEY}",
-                "Content-Type": "application/json",
-            },
-            json=payload,
-            timeout=LLM_TIMEOUT,
+        responses = MultiModalConversation.call(
+            api_key=QWEN_API_KEY,
+            model=LLM_MODEL,
+            messages=messages,
+            stream=True,
+            incremental_output=True,
         )
-    except requests.RequestException as e:
-        raise LLMError(f"网络请求失败: {e}")
+        for resp in responses:
+            if time.time() - started > REPORT_MAX_SECONDS:
+                raise LLMError(f"生成超时（>{REPORT_MAX_SECONDS}s），已收到 {len(''.join(parts))} 字")
 
-    if r.status_code != 200:
-        # 404 = 模型名不对 / 该地域不支持；400 = 参数或 content 格式问题
-        raise LLMError(f"HTTP {r.status_code}: {r.text[:500]}")
+            if resp.status_code != 200:
+                raise LLMError(
+                    f"status={resp.status_code}, code={resp.code}, "
+                    f"request_id={resp.request_id}, message={resp.message}"
+                )
 
-    try:
-        data = r.json()
-    except ValueError:
-        raise LLMError(f"响应不是 JSON: {r.text[:300]}")
+            output = getattr(resp, 'output', None)
+            choices = getattr(output, 'choices', None) if output else None
+            if not choices:
+                continue
 
-    choices = data.get("choices") or []
-    if not choices:
-        raise LLMError(f"响应无 choices: {json.dumps(data, ensure_ascii=False)[:300]}")
+            ch = choices[0]
+            message = ch.get('message') if isinstance(ch, dict) else getattr(ch, 'message', None)
+            if not message:
+                continue
 
-    content = choices[0].get("message", {}).get("content")
-    if isinstance(content, list):
-        content = "".join(p.get("text", "") for p in content if isinstance(p, dict))
-    if not content:
-        raise LLMError(f"模型返回空内容: {json.dumps(choices[0], ensure_ascii=False)[:300]}")
+            content = message.get('content') if isinstance(message, dict) else getattr(message, 'content', None)
+            for item in content or []:
+                t = item.get('text') if isinstance(item, dict) else getattr(item, 'text', None)
+                if t:
+                    parts.append(t)
+    finally:
+        if prev_base is not None:
+            dashscope.base_http_api_url = prev_base
 
-    return content
+    full = ''.join(parts).strip()
+    if not full:
+        raise LLMError("流结束但没有返回内容（可能只返回了 reasoning）")
+    return full
 
 
 def call_llm(prompt, system=SYSTEM_PROMPT):
-    """按 LLM_MODEL 自动选通道：qwen* 走原生接口，其他走兼容接口。"""
+    """按 LLM_MODEL 自动选通道：qwen* 走原生接口，其他走 Kimi 专属端点（流式）。"""
     if LLM_MODEL.lower().startswith("qwen"):
         resp = dashscope.Generation.call(
             model=LLM_MODEL,
@@ -214,7 +228,7 @@ def call_llm(prompt, system=SYSTEM_PROMPT):
                 {'role': 'user', 'content': [{'text': prompt}]}
             ],
             result_format='message',
-            timeout=LLM_TIMEOUT,
+            timeout=25,  # 与改造前一致（qwen 原生路径保持原样）
         )
         if resp.status_code != HTTPStatus.OK:
             raise LLMError(resp.message)
@@ -226,7 +240,7 @@ def call_llm(prompt, system=SYSTEM_PROMPT):
             content = str(content)
         return content
 
-    return _call_compat(prompt, system)
+    return _call_kimi_stream(prompt, system)
 
 # ✅ Product Info Configuration
 PRODUCT_URL = "https://fengshuispaceplanner.com/product/personalized-feng-shui-talisman/"
