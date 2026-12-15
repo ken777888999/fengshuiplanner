@@ -126,6 +126,82 @@ else:
     dashscope.api_key = QWEN_API_KEY
     logger.info("✅ API Key loaded")
 
+# ============================================================
+# ✅ LLM 配置（OpenAI 兼容协议）
+#    默认走百炼 compatible-mode；换模型只改 .env 三行，无需改代码
+#    LLM_BASE_URL / LLM_API_KEY / LLM_MODEL
+#    - 百炼:     https://dashscope.aliyuncs.com/compatible-mode/v1
+#    - Moonshot: https://api.moonshot.cn/v1
+# ============================================================
+LLM_BASE_URL = os.getenv("LLM_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1").rstrip("/")
+LLM_MODEL = os.getenv("LLM_MODEL", "kimi-k3.1-pro")
+LLM_API_KEY = os.getenv("LLM_API_KEY") or QWEN_API_KEY
+LLM_TIMEOUT = int(os.getenv("LLM_TIMEOUT", "60"))
+
+SYSTEM_PROMPT = (
+    'Expert Feng Shui consultant. Concise, professional responses. '
+    'Output plain Markdown directly without wrapping in code blocks. '
+    'Always address the user as "you/your", never "they/their". '
+    'Keep product recommendations simple and aligned with the product page - do not exaggerate claims.'
+)
+
+
+class LLMError(Exception):
+    pass
+
+
+def call_llm(prompt, system=SYSTEM_PROMPT, timeout=None):
+    """调用 OpenAI 兼容接口（百炼 compatible-mode / Moonshot / DeepSeek 均适用）。
+
+    注意：content 必须是纯字符串，不能用 DashScope 原生的 [{'text': ...}] 格式。
+    """
+    if not LLM_API_KEY:
+        raise LLMError("LLM_API_KEY / QWEN_API_KEY 未配置")
+
+    url = f"{LLM_BASE_URL}/chat/completions"
+    payload = {
+        "model": LLM_MODEL,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": prompt},
+        ],
+        "temperature": 0.7,
+    }
+
+    try:
+        r = requests.post(
+            url,
+            headers={
+                "Authorization": f"Bearer {LLM_API_KEY}",
+                "Content-Type": "application/json",
+            },
+            json=payload,
+            timeout=timeout or LLM_TIMEOUT,
+        )
+    except requests.RequestException as e:
+        raise LLMError(f"网络请求失败: {e}")
+
+    if r.status_code != 200:
+        # 404 = 模型名不对 / 该地域不支持；400 = 参数或 content 格式问题
+        raise LLMError(f"HTTP {r.status_code}: {r.text[:500]}")
+
+    try:
+        data = r.json()
+    except ValueError:
+        raise LLMError(f"响应不是 JSON: {r.text[:300]}")
+
+    choices = data.get("choices") or []
+    if not choices:
+        raise LLMError(f"响应无 choices: {json.dumps(data, ensure_ascii=False)[:300]}")
+
+    content = choices[0].get("message", {}).get("content")
+    if isinstance(content, list):
+        content = "".join(p.get("text", "") for p in content if isinstance(p, dict))
+    if not content:
+        raise LLMError(f"模型返回空内容: {json.dumps(choices[0], ensure_ascii=False)[:300]}")
+
+    return content
+
 # ✅ Product Info Configuration
 PRODUCT_URL = "https://fengshuispaceplanner.com/product/personalized-feng-shui-talisman/"
 PRODUCT_NAME = "Personalized Feng Shui Talisman"
@@ -525,59 +601,33 @@ CRITICAL RULES:
    - "hidden energy leaks"
 """
 
-        logger.info("📝 Calling Qwen API...")
+        logger.info(f"📝 Calling LLM API ({LLM_MODEL} @ {LLM_BASE_URL})...")
 
-        resp = dashscope.Generation.call(
-            model='kimi-k3.1-pro',
-            api_key=QWEN_API_KEY,
-            messages=[
-                {
-                    'role': 'system',
-                    'content': [{
-                        'text': 'Expert Feng Shui consultant. Concise, professional responses. Output plain Markdown directly without wrapping in code blocks. Always address the user as "you/your", never "they/their". Keep product recommendations simple and aligned with the product page - do not exaggerate claims.'
-                    }]
-                },
-                {'role': 'user', 'content': [{'text': prompt}]}
-            ],
-            result_format='message',
-            timeout=25
-        )
+        try:
+            full = call_llm(prompt)
+        except LLMError as e:
+            logger.error(f"❌ LLM API error: {e}")
+            return jsonify({"success": False, "error": str(e)}), 500
 
-        # ✅ 修复：正确的缩进
-        if resp.status_code == HTTPStatus.OK:
-            resp_content = resp.output.choices[0].message.content
-            if isinstance(resp_content, list) and len(resp_content) > 0:
-                if 'text' in resp_content[0]:
-                    full = resp_content[0]['text']
-                else:
-                    full = str(resp_content)
-            elif isinstance(resp_content, str):
-                full = resp_content
-            else:
-                full = str(resp_content)
+        full = clean_markdown_wrapper(full)
 
-            full = clean_markdown_wrapper(full)
+        report_id = str(uuid.uuid4())
 
-            report_id = str(uuid.uuid4())
+        # ✅ SQLite 持久化
+        save_report(report_id, full, kua, dirs, grid_data)
 
-            # ✅ SQLite 持久化
-            save_report(report_id, full, kua, dirs, grid_data)
+        content = full if is_paid else filter_report_for_free_tier(full)
 
-            content = full if is_paid else filter_report_for_free_tier(full)
+        logger.info(f"✅ Report generated: {report_id[:8]}...")
 
-            logger.info(f"✅ Report generated: {report_id[:8]}...")
-
-            return jsonify({
-                "success": True,
-                "reportId": report_id,
-                "analysis": content,
-                "isLocked": not is_paid,
-                "kua": kua,
-                "favorableDirections": dirs
-            })
-        else:
-            logger.error(f"❌ Qwen API error: {resp.message}")
-            return jsonify({"success": False, "error": resp.message}), 500
+        return jsonify({
+            "success": True,
+            "reportId": report_id,
+            "analysis": content,
+            "isLocked": not is_paid,
+            "kua": kua,
+            "favorableDirections": dirs
+        })
 
     except Exception as e:
         logger.error(f"❌ Error: {e}", exc_info=True)
