@@ -164,7 +164,8 @@ def _call_compat(prompt, system):
             {"role": "system", "content": system},
             {"role": "user", "content": prompt},
         ],
-        "temperature": 0.7,
+        # 注意：kimi-k3 系列不接受 temperature 参数（会 400），
+        # 这里刻意不传，由模型用默认值；需要时按模型名条件添加。
     }
 
     try:
