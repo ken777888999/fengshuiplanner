@@ -528,7 +528,7 @@ CRITICAL RULES:
         logger.info("📝 Calling Qwen API...")
 
         resp = dashscope.MultiModalConversation.call(
-            model='deepseek-v4.1-flash',
+            model='qwen3.8-omni-flash-realtime',
             api_key=QWEN_API_KEY,
             messages=[
                 {
