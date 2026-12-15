@@ -527,7 +527,7 @@ CRITICAL RULES:
 
         logger.info("📝 Calling Qwen API...")
 
-        resp = dashscope.Generation.call(
+        resp = dashscope.MultiModalConversation.call(
             model='kimi-k3.1-pro',
             api_key=QWEN_API_KEY,
             messages=[
