@@ -127,16 +127,15 @@ else:
     logger.info("✅ API Key loaded")
 
 # ============================================================
-# ✅ LLM 配置（OpenAI 兼容协议）
-#    默认走百炼 compatible-mode；换模型只改 .env 三行，无需改代码
-#    LLM_BASE_URL / LLM_API_KEY / LLM_MODEL
-#    - 百炼:     https://dashscope.aliyuncs.com/compatible-mode/v1
-#    - Moonshot: https://api.moonshot.cn/v1
+# ✅ 模型选择：只改下面这一行，不用动环境变量
+#   'kimi-k3.1-pro'        → 走百炼 OpenAI 兼容接口（Kimi/DeepSeek/GLM 等第三方模型只支持这种方式）
+#   'qwen3.7-max-preview'  → 走 DashScope 原生接口（即原来那套逻辑，原样保留）
 # ============================================================
-LLM_BASE_URL = os.getenv("LLM_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1").rstrip("/")
-LLM_MODEL = os.getenv("LLM_MODEL", "kimi-k3.1-pro")
-LLM_API_KEY = os.getenv("LLM_API_KEY") or QWEN_API_KEY
-LLM_TIMEOUT = int(os.getenv("LLM_TIMEOUT", "60"))
+LLM_MODEL = 'kimi-k3.1-pro'
+LLM_TIMEOUT = 60
+
+# 百炼 OpenAI 兼容接口（第三方模型专用）
+DASHSCOPE_COMPAT_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 
 SYSTEM_PROMPT = (
     'Expert Feng Shui consultant. Concise, professional responses. '
@@ -150,15 +149,15 @@ class LLMError(Exception):
     pass
 
 
-def call_llm(prompt, system=SYSTEM_PROMPT, timeout=None):
-    """调用 OpenAI 兼容接口（百炼 compatible-mode / Moonshot / DeepSeek 均适用）。
+def _call_compat(prompt, system):
+    """第三方模型：走百炼 OpenAI 兼容接口。
 
     注意：content 必须是纯字符串，不能用 DashScope 原生的 [{'text': ...}] 格式。
     """
-    if not LLM_API_KEY:
-        raise LLMError("LLM_API_KEY / QWEN_API_KEY 未配置")
+    if not QWEN_API_KEY:
+        raise LLMError("QWEN_API_KEY 未配置")
 
-    url = f"{LLM_BASE_URL}/chat/completions"
+    url = f"{DASHSCOPE_COMPAT_URL}/chat/completions"
     payload = {
         "model": LLM_MODEL,
         "messages": [
@@ -172,11 +171,11 @@ def call_llm(prompt, system=SYSTEM_PROMPT, timeout=None):
         r = requests.post(
             url,
             headers={
-                "Authorization": f"Bearer {LLM_API_KEY}",
+                "Authorization": f"Bearer {QWEN_API_KEY}",
                 "Content-Type": "application/json",
             },
             json=payload,
-            timeout=timeout or LLM_TIMEOUT,
+            timeout=LLM_TIMEOUT,
         )
     except requests.RequestException as e:
         raise LLMError(f"网络请求失败: {e}")
@@ -201,6 +200,32 @@ def call_llm(prompt, system=SYSTEM_PROMPT, timeout=None):
         raise LLMError(f"模型返回空内容: {json.dumps(choices[0], ensure_ascii=False)[:300]}")
 
     return content
+
+
+def call_llm(prompt, system=SYSTEM_PROMPT):
+    """按 LLM_MODEL 自动选通道：qwen* 走原生接口，其他走兼容接口。"""
+    if LLM_MODEL.lower().startswith("qwen"):
+        resp = dashscope.Generation.call(
+            model=LLM_MODEL,
+            api_key=QWEN_API_KEY,
+            messages=[
+                {'role': 'system', 'content': [{'text': system}]},
+                {'role': 'user', 'content': [{'text': prompt}]}
+            ],
+            result_format='message',
+            timeout=LLM_TIMEOUT,
+        )
+        if resp.status_code != HTTPStatus.OK:
+            raise LLMError(resp.message)
+
+        content = resp.output.choices[0].message.content
+        if isinstance(content, list) and len(content) > 0:
+            content = content[0]['text'] if 'text' in content[0] else str(content)
+        elif not isinstance(content, str):
+            content = str(content)
+        return content
+
+    return _call_compat(prompt, system)
 
 # ✅ Product Info Configuration
 PRODUCT_URL = "https://fengshuispaceplanner.com/product/personalized-feng-shui-talisman/"
@@ -601,7 +626,7 @@ CRITICAL RULES:
    - "hidden energy leaks"
 """
 
-        logger.info(f"📝 Calling LLM API ({LLM_MODEL} @ {LLM_BASE_URL})...")
+        logger.info(f"📝 Calling LLM API ({LLM_MODEL})...")
 
         try:
             full = call_llm(prompt)
